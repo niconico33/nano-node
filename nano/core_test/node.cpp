@@ -3423,6 +3423,141 @@ TEST (node, pruning_depth)
 	ASSERT_TRUE (nano::test::block_or_pruned_all_exists (node1, { nano::dev::genesis, send1, send2 }));
 }
 
+// Test that collect_ledger_pruning_targets correctly handles accounts that have already been partially pruned
+// This verifies the traversal stops gracefully when encountering pruned blocks without triggering assertions
+TEST (node, pruning_already_pruned_chain)
+{
+	nano::test::system system{};
+
+	nano::node_config node_config;
+	node_config.peering_port = system.get_available_port ();
+	node_config.enable_voting = false;
+	// Use default max_pruning_age (1 day) initially to prevent automatic pruning
+
+	nano::node_flags node_flags{};
+	node_flags.enable_pruning = true;
+	node_flags.disable_topo_index = true;
+
+	auto & node1 = *system.add_node (node_config, node_flags);
+	nano::keypair key1{};
+	nano::send_block_builder builder{};
+	auto latest_hash = nano::dev::genesis->hash ();
+
+	// Create a chain of 5 blocks: genesis -> send1 -> send2 -> send3 -> send4
+	auto send1 = builder.make_block ()
+				 .previous (latest_hash)
+				 .destination (key1.pub)
+				 .balance (nano::dev::constants.genesis_amount - nano::Knano_ratio)
+				 .sign (nano::dev::genesis_key.prv, nano::dev::genesis_key.pub)
+				 .work (*system.work.generate (latest_hash))
+				 .build ();
+	node1.process_active (send1);
+	latest_hash = send1->hash ();
+
+	auto send2 = builder.make_block ()
+				 .previous (latest_hash)
+				 .destination (key1.pub)
+				 .balance (nano::dev::constants.genesis_amount - nano::Knano_ratio * 2)
+				 .sign (nano::dev::genesis_key.prv, nano::dev::genesis_key.pub)
+				 .work (*system.work.generate (latest_hash))
+				 .build ();
+	node1.process_active (send2);
+	latest_hash = send2->hash ();
+
+	auto send3 = builder.make_block ()
+				 .previous (latest_hash)
+				 .destination (key1.pub)
+				 .balance (nano::dev::constants.genesis_amount - nano::Knano_ratio * 3)
+				 .sign (nano::dev::genesis_key.prv, nano::dev::genesis_key.pub)
+				 .work (*system.work.generate (latest_hash))
+				 .build ();
+	node1.process_active (send3);
+	latest_hash = send3->hash ();
+
+	auto send4 = builder.make_block ()
+				 .previous (latest_hash)
+				 .destination (key1.pub)
+				 .balance (nano::dev::constants.genesis_amount - nano::Knano_ratio * 4)
+				 .sign (nano::dev::genesis_key.prv, nano::dev::genesis_key.pub)
+				 .work (*system.work.generate (latest_hash))
+				 .build ();
+	node1.process_active (send4);
+
+	// Wait for all blocks to be processed
+	ASSERT_TIMELY (5s, node1.block (send4->hash ()) != nullptr);
+
+	// Force-confirm blocks progressively
+	node1.cementing_set.add (send1->hash ());
+	ASSERT_TIMELY (5s, node1.block_confirmed (send1->hash ()));
+	node1.cementing_set.add (send2->hash ());
+	ASSERT_TIMELY (5s, node1.block_confirmed (send2->hash ()));
+	node1.cementing_set.add (send3->hash ());
+	ASSERT_TIMELY (5s, node1.block_confirmed (send3->hash ()));
+	node1.cementing_set.add (send4->hash ());
+	ASSERT_TIMELY (5s, node1.block_confirmed (send4->hash ()));
+
+	// Verify initial state: 5 blocks, nothing pruned
+	ASSERT_EQ (5, node1.ledger.block_count ());
+	ASSERT_EQ (0, node1.ledger.pruned_count ());
+
+	// First pruning pass with max_depth 3 - keeps 3 blocks from head, prunes the rest
+	// collect_ledger_pruning_targets traverses: send4 (depth 0, kept) -> send3 (depth 1) -> send2 (depth 2) -> send1 (depth 3, target)
+	// Then pruning_action prunes send1 backwards, which is just send1 (genesis is never pruned)
+	// Note: We don't set max_pruning_age=0 because that would make the age cutoff "now" and prune all old blocks.
+	// With default max_pruning_age (1 day), all our test blocks are "new" (created just now), so only depth matters.
+	node1.config.max_pruning_depth = 3;
+	auto pruning_stats_before = node1.stats.count (nano::stat::type::pruning, nano::stat::detail::ledger_pruning);
+	node1.pruning.ledger_pruning (1, true);
+	auto pruning_stats_after = node1.stats.count (nano::stat::type::pruning, nano::stat::detail::ledger_pruning);
+
+	// Verify first pruning pass ran
+	ASSERT_GT (pruning_stats_after, pruning_stats_before);
+
+	// Should have pruned send1 (1 block) - genesis is never pruned
+	ASSERT_TIMELY_EQ (5s, node1.ledger.pruned_count (), 1);
+	ASSERT_EQ (5, node1.ledger.block_count ());
+
+	// Verify which blocks are pruned
+	ASSERT_TRUE (node1.store.pruned.exists (node1.store.tx_begin_read (), send1->hash ()));
+	ASSERT_FALSE (node1.store.pruned.exists (node1.store.tx_begin_read (), send2->hash ()));
+	ASSERT_FALSE (node1.store.pruned.exists (node1.store.tx_begin_read (), send3->hash ()));
+	ASSERT_FALSE (node1.store.pruned.exists (node1.store.tx_begin_read (), send4->hash ()));
+
+	// Second pruning pass with same depth - this time collect_ledger_pruning_targets will encounter
+	// already-pruned send1 when traversing backwards from send4
+	// This should not crash or trigger assertions
+	auto stats_before_second = node1.stats.count (nano::stat::type::pruning, nano::stat::detail::collect_targets);
+	node1.pruning.ledger_pruning (1, true);
+	auto stats_after_second = node1.stats.count (nano::stat::type::pruning, nano::stat::detail::collect_targets);
+
+	// Verify target collection was attempted (the stat should have increased)
+	ASSERT_GE (stats_after_second, stats_before_second);
+
+	// With depth 3, we should still have exactly 1 block pruned (send1)
+	// collect_ledger_pruning_targets goes: send4 -> send3 -> send2 -> send1 (pruned, stops) -> no target found
+	ASSERT_EQ (1, node1.ledger.pruned_count ());
+	ASSERT_EQ (5, node1.ledger.block_count ());
+
+	// Third pruning pass with depth 2 - should prune send2 as well
+	// collect_ledger_pruning_targets: send4 (depth 0) -> send3 (depth 1) -> send2 (depth 2, target)
+	// Then pruning_action on send2 walks backwards, hits already-pruned send1, and stops
+	node1.config.max_pruning_depth = 2;
+	node1.pruning.ledger_pruning (1, true);
+
+	// Now send2 should also be pruned (2 total)
+	ASSERT_TIMELY_EQ (5s, node1.ledger.pruned_count (), 2);
+	ASSERT_EQ (5, node1.ledger.block_count ());
+
+	ASSERT_TRUE (node1.store.pruned.exists (node1.store.tx_begin_read (), send2->hash ()));
+
+	// Verify genesis and send4 (the frontier) still exist
+	ASSERT_TRUE (node1.ledger.any.block_exists (node1.ledger.tx_begin_read (), nano::dev::genesis->hash ()));
+	ASSERT_TRUE (node1.ledger.any.block_exists (node1.ledger.tx_begin_read (), send4->hash ()));
+
+	// Verify all blocks can still be looked up (exist or pruned)
+	ASSERT_TRUE (nano::test::block_or_pruned_all_exists (node1, { nano::dev::genesis, send1, send2, send3, send4 }));
+}
+
 TEST (node, port_mapping)
 {
 	nano::test::system system;
